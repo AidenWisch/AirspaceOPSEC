@@ -1,6 +1,10 @@
 # AirspaceOPSEC: Evolution from MobileNetV3 to 4K Real-Time Tiny-Drone Detection on Raspberry Pi 5
 
-*Complete engineering walkthrough, technological advances over stock SSDLite-MobileNetV3 fine-tuning, and step-by-step instructions to retrain and export the model on the university JupyterHub GPU cluster.*
+*What we built, what we learned, and step-by-step instructions to retrain and export the model on the university JupyterHub GPU cluster.*
+
+> **Handoff.** Mackler owns training on the cluster (Sections 3 and 5). Aiden owns inference and the Pi 5 hardware (Section 4): send the exported NCNN zip and Aiden runs it on the Pi and the test clips. Test results and their caveats are in `tests/REPORT.md`; read Sections 2 and 5 of it before choosing settings.
+>
+> **TL;DR for the cluster run:** download `airspace-yolo-crop416.zip` from release `dataset-v1`, train YOLO26n at `imgsz=416`, 80 epochs, batch 64, **`cls_pw=0.0`**, export to NCNN. That reproduces our current best model; anything you change from there is a new experiment.
 
 ---
 
@@ -10,7 +14,7 @@ The original project proposal fine-tuned a stock torchvision `ssdlite320_mobilen
 
 While that baseline reached **0.706 mAP@0.5** on Kaggle close-up photos, real-world sky testing exposed a severe gap: distant aircraft and consumer drones (like a DJI Mavic Air in 4K backyard footage) occupy only **10–30 pixels** out of a `3840×2160` frame. Downscaling the whole frame to `320×320` or `640×640` crushed a 10×9 px drone to **1.7×2.7 px**, resulting in **0% recall**.
 
-Through systematic empirical benchmarking across four engineering stages, we progressed from **0% to 96.2–98.1% recall** on a 10×9 px Mavic Air in 4K sky video—while running at **10.8–14.9 FPS real-time on Raspberry Pi 5 CPU** with **0/100 false alarms** on real cloudy sky.
+Over four stages, recall on a 10×9 px Mavic Air in a 4K backyard clip went from 0 to 41/53 (77%, IoU ≥ 0.3), at 10.8 FPS on the Pi 5 CPU. Caveat: that clip is from the same flight as some training clips (see `tests/REPORT.md` §2).
 
 ### Progression Across Experiments
 
@@ -19,8 +23,8 @@ Through systematic empirical benchmarking across four engineering stages, we pro
 | **0. Baseline** (`baseline_4060`) | Stock `SSDLite320-MobileNetV3-Large`, `min_ratio=0.2` | 0.383 / 0.706 / 0.188 | 0/77 · 0/146 · 220/481 | — | 36–39 ms (~26 FPS) |
 | **1. Anchors + Res + Aug** (`zoomout_512`) | `min_ratio=0.05`, 512×512, full-LR unfreeze, 4× SSD `RandomZoomOut` | 0.472 / 0.862 / 0.335 | 0/77 · 17/146 · 203/481 | — | ~103 ms (9.7 FPS) |
 | **2. SAM 3 Self-Train** (`tv_zoomout_512`) | +1,922 SAM 3 pseudo-labeled TV frames (strict Oshkosh holdout `≥19020`) | 0.481 / 0.861 / 0.352 | 3/77 · 46/146 · 417/481 | Full frame: `0%` *(1:1 crop hits plane, mislabels drone as Airplane)* | ~98 ms ONNX (10 FPS) |
-| **3. YOLO26n + NCNN** (`yolo26n_tv` / `960`) | Finer P3 stride-8 head + NCNN ARM64 NEON (`640` and `960` px) | **0.528 / 0.905 / 0.428** *(960: 0.533)* | **28/77 · 112/146 · 432/481** *(960 px)* | Full-frame 640: **0/53** Drone · **0/41** Plane *(35 false Birds)* | 60.6 ms @ 640 *(130 ms est. @ 960)* |
-| **4. Two-Stage 4K + Native-Crop Retrain** (`yolo26n_crop416` + `pi_detect_4k.py`) | Stage-1 1080p sky search + Stage-2 native 1:1 `416×416` NCNN crops + balanced multi-source crop dataset + hard sky negatives | 0.516 / 0.894 / 0.406 *(Val: 0.899 @.5, 91.1% P)* | *(full-frame 416 not intended for 1080p single-pass)* | **51/53 (96.2%) Drone** · 17/41 Plane @ `0.40` (**52/53 = 98.1% Drone · 29/41 = 70.7% Plane** @ `0.25`), **0 Bird FPs**, **0/100** empty-sky FPs | **23.2 ms/crop** (**10.8–14.9 FPS** end-to-end 4K!) |
+| **3. YOLO26n + NCNN** (`yolo26n_tv` / `960`) | Finer P3 stride-8 head + NCNN ARM64 NEON (`640` and `960` px) | **0.528 / 0.905 / 0.428** *(960: 0.533)* | **28/77 · 112/146 · 432/481** *(960 px)* | Full-frame 640: **0/53** Drone · **0/41** Plane · 2-stage 640: 33/53 Drone · 20/41 Plane | 60.6 ms @ 640 *(130 ms est. @ 960)* |
+| **4. Two-Stage 4K + Native-Crop Retrain** (`yolo26n_crop416` + `pi_detect_4k.py`) | Stage-1 1080p sky search + Stage-2 native 1:1 `416×416` NCNN crops + balanced multi-source crop dataset + hard sky negatives | 0.516 / 0.894 / 0.406 *(Val: 0.899 @.5, 91.1% P)* | *(full-frame 416 not intended for 1080p single-pass)* | 41/53 (77%) Drone · 16/41 Plane @ `0.40`; 42/53 Drone · 28/41 Plane @ `0.25` (IoU ≥ 0.3) | ~23 ms per 416 pass; 10.8 FPS 2-stage, 8.7 FPS hybrid |
 
 ---
 
@@ -71,10 +75,10 @@ Auditing the original pipeline revealed four severe data defects:
 | **DUT Anti-UAV** (`train`) | +800 | Drone +800 | Diverse tiny RGB sky UAVs |
 | **MAV-VID** (`train`, evenly strided) | +600 | Drone +600 | Diverse multirotor models & outdoor lighting |
 | **1080p TV Planespotting** (capped, no remap) | +700 | Airplane +663 · Hellicopter +37 | Real webcam domain airplanes/helicopters without diluting drones |
-| **Real-Sky Hard Negatives** (`window_sky_1` + empty backyard sky/trees) | +996 | Empty (`0` boxes) | Eliminates cloud, building, antenna, and bare-tree false positives |
+| **Real-Sky Hard Negatives** (`window_sky_1` + empty backyard sky/trees) | +996 | Empty (`0` boxes) | Fewer cloud, building, antenna, and bare-tree false positives. Because `window_sky_1` is in training, it can't be used as an empty-sky test. |
 | **Total Train** | **8,130** | **Airplane 1,628 · Bird 1,755 · Drone 3,857 · Hellicopter 934** | Balanced native-resolution crop training |
 
-> **Recommended v2 improvement:** Notice `Drone` (3,857) is ~2.4× larger than `Airplane` (1,628) and `Bird` (1,755). For a v2 cluster run, cap DUT/MAV-VID/Halmstad-Drone (e.g., `--max-dut 400 --max-mavvid 300`) and optionally add **Det-Fly** (4K DJI Mavic) + **MVA2023 SOD4SB** (4K tiny birds) + more distant `<80 px` Oshkosh/Halmstad airplanes to hit a **1:1:1:1 (~1,800 boxes/class)** balance.
+> **Class imbalance: we tested loss weighting, and it made things worse.** `Drone` (3,857 boxes) outnumbers `Airplane` (1,628), `Bird` (1,755) and `Hellicopter` (934). Ultralytics 8.4+ can weight the class loss with `cls_pw` (`w_c ∝ (1/N_c)^cls_pw`; 0.5 gives Drone ~0.67). We trained `cls_pw=0.5` against `0.0` on identical data and settings. Kaggle test barely moved (mAP 0.516 → 0.522, @.5 0.894 → 0.879), but on the 4K clips the weighted model called far more planes and birds "Drone" (backyard plane→Drone 1 → 10 of 41; Heathrow bird recall 28 → 0 of 118). **Use `cls_pw=0.0`.** Full numbers: `tests/REPORT.md` §5.
 
 ---
 
@@ -105,6 +109,7 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 pip install "ultralytics>=8.4.216" ncnn opencv-python-headless torchmetrics pycocotools mcos-decoder ipykernel
+# (mcos-decoder only matters for Option B: make_crop_data.py uses it to read Halmstad .mat labels)
 
 # Register the venv so it shows up in JupyterHub's Kernel selector
 python -m ipykernel install --user --name airspace-yolo --display-name "Python (AirspaceOPSEC YOLO26)"
@@ -117,11 +122,13 @@ python -c "import torch, ultralytics; print('CUDA:', torch.cuda.is_available(), 
 
 ### Step 3: Upload & Configure the Dataset (`airspace-yolo-crop416`)
 
-#### Option A — Using the pre-built `airspace-yolo-crop416.zip` (Fastest)
-Upload `airspace-yolo-crop416.zip` (plus `splits.json`, `eval_kaggle.py`, `eval_session.py`, and optionally `tests/backyard_mavic_plane_1/`) via JupyterHub's file uploader or `scp`:
+#### Option A — Pull `airspace-yolo-crop416.zip` Directly from GitHub Releases (Fastest)
+Pull the dataset directly into JupyterHub with `curl` (no manual upload needed):
 
 ```bash
 cd ~/airspace-cluster
+mkdir -p data
+curl -LO https://github.com/AidenWisch/AirspaceOPSEC/releases/download/dataset-v1/airspace-yolo-crop416.zip
 unzip -q airspace-yolo-crop416.zip -d data/
 ```
 
@@ -198,6 +205,7 @@ results = model.train(
     batch=64,               # ~4 GB VRAM; drop to 32 if VRAM < 8 GB
     workers=4,              # match allocated CPU cores in JupyterHub
     cache="ram",            # use "ram" if JupyterHub has >=24 GB RAM, else False
+    cls_pw=0.0,             # keep 0.0: our 0.5 test raised false Drone alarms on 4K clips (tests/REPORT.md §5)
     seed=0,
     mosaic=1.0,
     close_mosaic=10,
@@ -209,10 +217,7 @@ results = model.train(
 )
 ```
 
-> **Want to experiment on the cluster?** Try comparing:
-> - `imgsz=320` (ultra-fast ~16 ms/crop on Pi 5) vs `imgsz=416` (sweet spot, 23 ms/crop) vs `imgsz=640` (60 ms/crop)
-> - `model = YOLO("yolo26s.pt")` (Small variant — heavier, good for cluster vs Pi speed/accuracy comparison!)
-> - `copy_paste=0.15` (helps tiny overlapping sky objects)
+> **Ablations worth running on the cluster:** `imgsz` 320 / 416 / 640, or `yolo26n.pt` vs `yolo26s.pt` (Aiden can measure Pi speed for each). `cls_pw` 0.0 vs 0.5 is already done (0.0 wins); 1.0 would be new. Kaggle test alone can mislead here: send the exported models over so they can be scored on the 4K clips too.
 
 #### Cell 3 — Evaluate on Fixed Kaggle `val` & `test` Splits + Inspect Plots
 ```python
@@ -238,7 +243,7 @@ for plot in ("results.png", "confusion_matrix_normalized.png", "PR_curve.png"):
 ```python
 import shutil
 
-# 1. NCNN export (best CPU runtime for Raspberry Pi 5 ARM64 NEON: ~23.2 ms @ 416x416)
+# 1. NCNN export (best CPU runtime for Raspberry Pi 5 ARM64 NEON: ~23 ms per 416x416 pass)
 ncnn_dir = Path(best.export(format="ncnn", imgsz=416))
 print("Exported NCNN:", ncnn_dir)
 
@@ -255,6 +260,8 @@ print("Download this from JupyterHub:", f"{zip_out}.zip")
 ---
 
 ## 4. Deploying the Cluster-Trained Model to Raspberry Pi 5
+
+*Aiden handles this step. Send the `<RUN_NAME>_ncnn.zip`; the commands below are for reference.*
 
 Once you download `<RUN_NAME>_ncnn.zip` from JupyterHub onto your Mac:
 
